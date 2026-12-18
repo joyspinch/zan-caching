@@ -1,0 +1,12 @@
+{
+  "cache_memory": {
+    "arc": true,
+    "out": "tests/conformance/cache_memory.out",
+    "src": "tests/conformance/cache_memory.zan"
+  },
+  "caching_resilience_round17": {
+    "arc": true,
+    "out": "tests/conformance/caching_resilience_round17.out",
+    "src": "tests/conformance/caching_resilience_round17.zan"
+  }
+}
