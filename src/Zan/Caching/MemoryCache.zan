@@ -32,7 +32,7 @@ public class MemoryCache<TValue> : IDisposable {
     private long ttlUs;      // 0 = 不过期
     private bool sliding;
     private bool locked;
-    private object gate;
+    private CacheSync sync;
     private CacheStats stats;
 
     public MemoryCache() {
@@ -47,7 +47,7 @@ public class MemoryCache<TValue> : IDisposable {
         this.ttlUs = 0;
         this.sliding = false;
         this.locked = false;
-        this.gate = new object();
+        this.sync = new CacheSync();
         this.stats = new CacheStats();
     }
 
@@ -87,7 +87,9 @@ public class MemoryCache<TValue> : IDisposable {
 
     public void SetCapacity(int maxEntries) {
         if (this.locked) {
-            lock (this.gate) { this.SetCapacityCore(maxEntries); }
+            this.sync.Enter();
+            try { this.SetCapacityCore(maxEntries); }
+            finally { this.sync.Exit(); }
             return;
         }
         this.SetCapacityCore(maxEntries);
@@ -96,6 +98,7 @@ public class MemoryCache<TValue> : IDisposable {
     private void SetCapacityCore(int maxEntries) {
         if (maxEntries < 0) { maxEntries = 0; }
         this.capacity = maxEntries;
+        this.sync.StoreCapacity(maxEntries);
         if (this.capacity > 0 && this.used > this.capacity) { this.SweepCore(); }
         while (this.capacity > 0 && this.used > this.capacity) {
             this.EvictTail();
@@ -104,56 +107,57 @@ public class MemoryCache<TValue> : IDisposable {
 
     // 固定 TTL（写入时刻起算）。
     public void SetTtl(long ttlMs) {
+        long us = MemoryCache<TValue>.ToTtlUs(ttlMs);
         if (this.locked) {
-            lock (this.gate) {
-                this.ttlUs = MemoryCache<TValue>.ToTtlUs(ttlMs);
+            this.sync.Enter();
+            try {
+                this.ttlUs = us;
                 this.sliding = false;
-            }
+                this.sync.StoreTtlUs(us);
+                this.sync.StoreSliding(false);
+            } finally { this.sync.Exit(); }
             return;
         }
-        this.ttlUs = MemoryCache<TValue>.ToTtlUs(ttlMs);
+        this.ttlUs = us;
         this.sliding = false;
+        this.sync.StoreTtlUs(us);
+        this.sync.StoreSliding(false);
     }
 
     // 滑动 TTL（每次命中续期）。
     public void SetSlidingTtl(long ttlMs) {
+        long us = MemoryCache<TValue>.ToTtlUs(ttlMs);
+        bool sl = ttlMs > 0;
         if (this.locked) {
-            lock (this.gate) {
-                this.ttlUs = MemoryCache<TValue>.ToTtlUs(ttlMs);
-                this.sliding = ttlMs > 0;
-            }
+            this.sync.Enter();
+            try {
+                this.ttlUs = us;
+                this.sliding = sl;
+                this.sync.StoreTtlUs(us);
+                this.sync.StoreSliding(sl);
+            } finally { this.sync.Exit(); }
             return;
         }
-        this.ttlUs = MemoryCache<TValue>.ToTtlUs(ttlMs);
-        this.sliding = ttlMs > 0;
+        this.ttlUs = us;
+        this.sliding = sl;
+        this.sync.StoreTtlUs(us);
+        this.sync.StoreSliding(sl);
     }
 
     public int Capacity() {
-        if (this.locked) {
-            lock (this.gate) { return this.capacity; }
-        }
-        return this.capacity;
+        return this.locked ? this.sync.LoadCapacity() : this.capacity;
     }
 
     public long TtlMs() {
-        if (this.locked) {
-            lock (this.gate) { return this.ttlUs / 1000L; }
-        }
-        return this.ttlUs / 1000L;
+        return (this.locked ? this.sync.LoadTtlUs() : this.ttlUs) / 1000L;
     }
 
     public bool IsSliding() {
-        if (this.locked) {
-            lock (this.gate) { return this.sliding; }
-        }
-        return this.sliding;
+        return this.locked ? this.sync.LoadSliding() : this.sliding;
     }
 
     public int Count() {
-        if (this.locked) {
-            lock (this.gate) { return this.used; }
-        }
-        return this.used;
+        return this.locked ? this.sync.LoadUsed() : this.used;
     }
 
     // ---- 读写 ----
@@ -161,9 +165,33 @@ public class MemoryCache<TValue> : IDisposable {
     // 命中返回值，未命中返回 null（值类型不适用，见类注释）。
     public TValue Get(string key) {
         if (this.locked) {
-            lock (this.gate) { return this.GetCore(key); }
+            CacheSync s = this.sync;
+            s.Enter();
+            try { return this.GetCore(key); }
+            finally { s.Exit(); }
         }
         return this.GetCore(key);
+    }
+
+    // 供 LayeredCache 复用的 L1 命中记账读路径：在已持有的 L1 锁内顺带累加命中计数，
+    // 消除热路径上额外的原子 FetchAdd 跨核缓存行争用。
+    internal TValue GetHitCounted(string key) {
+        CacheSync s = this.sync;
+        if (this.locked) {
+            s.Enter();
+            try {
+                TValue v = this.GetCore(key);
+                if (v != null) { s.IncExternalHitsLocked(); }
+                return v;
+            } finally { s.Exit(); }
+        }
+        TValue res = this.GetCore(key);
+        if (res != null) { s.IncExternalHitsLocked(); }
+        return res;
+    }
+
+    internal long LoadExternalHits() {
+        return this.sync.LoadExternalHits();
     }
 
     private TValue GetCore(string key) {
@@ -240,7 +268,9 @@ public class MemoryCache<TValue> : IDisposable {
     // 在同一个临界区完成未命中判定和登记，用户代码与 await 一律在锁外执行。
     private TValue BeginFill(string key, out CacheFill fill) {
         if (this.locked) {
-            lock (this.gate) { return this.BeginFillCore(key, out fill); }
+            this.sync.Enter();
+            try { return this.BeginFillCore(key, out fill); }
+            finally { this.sync.Exit(); }
         }
         return this.BeginFillCore(key, out fill);
     }
@@ -256,7 +286,9 @@ public class MemoryCache<TValue> : IDisposable {
 
     private TValue EndFill(string key, CacheFill fill, TValue value, long ttlMs) {
         if (this.locked) {
-            lock (this.gate) { return this.EndFillCore(key, fill, value, ttlMs); }
+            this.sync.Enter();
+            try { return this.EndFillCore(key, fill, value, ttlMs); }
+            finally { this.sync.Exit(); }
         }
         return this.EndFillCore(key, fill, value, ttlMs);
     }
@@ -278,7 +310,9 @@ public class MemoryCache<TValue> : IDisposable {
     // 存在性判断，不续期、不计命中、不动 LRU（探针/探活专用）。
     public bool Contains(string key) {
         if (this.locked) {
-            lock (this.gate) { return this.ContainsCore(key); }
+            this.sync.Enter();
+            try { return this.ContainsCore(key); }
+            finally { this.sync.Exit(); }
         }
         return this.ContainsCore(key);
     }
@@ -299,7 +333,9 @@ public class MemoryCache<TValue> : IDisposable {
     // 按构造时配置的 TTL 写入（单次加锁读取默认 TTL 并写入，消除竞态）。
     public void Set(string key, TValue value) {
         if (this.locked) {
-            lock (this.gate) { this.SetCoreUs(key, value, this.ttlUs); }
+            this.sync.Enter();
+            try { this.SetCoreUs(key, value, this.ttlUs); }
+            finally { this.sync.Exit(); }
             return;
         }
         this.SetCoreUs(key, value, this.ttlUs);
@@ -309,7 +345,9 @@ public class MemoryCache<TValue> : IDisposable {
     public void Set(string key, TValue value, long ttlMs) {
         long deltaUs = MemoryCache<TValue>.ToTtlUs(ttlMs);
         if (this.locked) {
-            lock (this.gate) { this.SetCoreUs(key, value, deltaUs); }
+            this.sync.Enter();
+            try { this.SetCoreUs(key, value, deltaUs); }
+            finally { this.sync.Exit(); }
             return;
         }
         this.SetCoreUs(key, value, deltaUs);
@@ -320,7 +358,9 @@ public class MemoryCache<TValue> : IDisposable {
     // 键不存在或已过期返回 false，不写入（调用方按新窗口带 TTL 重建）。
     public bool SetKeepTtl(string key, TValue value) {
         if (this.locked) {
-            lock (this.gate) { return this.SetKeepTtlCore(key, value); }
+            this.sync.Enter();
+            try { return this.SetKeepTtlCore(key, value); }
+            finally { this.sync.Exit(); }
         }
         return this.SetKeepTtlCore(key, value);
     }
@@ -386,13 +426,16 @@ public class MemoryCache<TValue> : IDisposable {
         this.LinkHead(s);
         this.index.Add(key, s);
         this.used = this.used + 1;
+        this.sync.StoreUsed(this.used);
         this.stats.sets = this.stats.sets + 1;
     }
 
     // 移除并返回原值；不存在返回 null。
     public TValue TryRemove(string key) {
         if (this.locked) {
-            lock (this.gate) { return this.TryRemoveCore(key); }
+            this.sync.Enter();
+            try { return this.TryRemoveCore(key); }
+            finally { this.sync.Exit(); }
         }
         return this.TryRemoveCore(key);
     }
@@ -419,7 +462,9 @@ public class MemoryCache<TValue> : IDisposable {
 
     public bool Remove(string key) {
         if (this.locked) {
-            lock (this.gate) { return this.RemoveCore(key); }
+            this.sync.Enter();
+            try { return this.RemoveCore(key); }
+            finally { this.sync.Exit(); }
         }
         return this.RemoveCore(key);
     }
@@ -444,7 +489,9 @@ public class MemoryCache<TValue> : IDisposable {
 
     public void Clear() {
         if (this.locked) {
-            lock (this.gate) { this.ClearCore(); }
+            this.sync.Enter();
+            try { this.ClearCore(); }
+            finally { this.sync.Exit(); }
             return;
         }
         this.ClearCore();
@@ -479,12 +526,15 @@ public class MemoryCache<TValue> : IDisposable {
         this.head = -1;
         this.tail = -1;
         this.used = 0;
+        this.sync.StoreUsed(0);
     }
 
     // 只访问已到期的槽位。没有到期项时一次检查即返回。
     public int Sweep() {
         if (this.locked) {
-            lock (this.gate) { return this.SweepCore(); }
+            this.sync.Enter();
+            try { return this.SweepCore(); }
+            finally { this.sync.Exit(); }
         }
         return this.SweepCore();
     }
@@ -569,7 +619,9 @@ public class MemoryCache<TValue> : IDisposable {
 
     public CacheStats Stats() {
         if (this.locked) {
-            lock (this.gate) { return this.StatsCore(); }
+            this.sync.Enter();
+            try { return this.StatsCore(); }
+            finally { this.sync.Exit(); }
         }
         return this.StatsCore();
     }
@@ -613,6 +665,7 @@ public class MemoryCache<TValue> : IDisposable {
         e.next = this.freeHead;
         this.freeHead = i;
         this.used = this.used - 1;
+        this.sync.StoreUsed(this.used);
     }
 
     private void DropSlot(int i) {

@@ -1,0 +1,113 @@
+using System;
+using System.Threading;
+
+namespace Zan.Caching;
+
+// 非泛型轻量同步原语与元数据镜像：
+//   * 避免泛型类直接对实例字段做内联 Atomic；
+//   * 零 OS 互斥锁句柄分配，Dispose 幂等且无并发 UAF 风险；
+//   * 极短内存临界区采用 TTAS 自旋锁（64 次 Pause 后 Thread.Sleep(0) 让出时间片），
+//     消除 Monitor 全局表查找开销，同时为 Count/Capacity/TtlMs/IsSliding 及 LayeredCache
+//     L1 命中计数提供无锁读路径与锁内零 RMW 记账。
+internal class CacheSync {
+    private int spinLock;
+    private long p0; private long p1; private long p2; private long p3;
+    private long p4; private long p5; private long p6; private long p7;
+    private long p8; private long p9; private long p10; private long p11;
+    private long p12; private long p13; private long p14; private long p15;
+    internal long used;
+    internal long capacity;
+    internal long ttlUs;
+    internal long sliding;
+    internal long externalHits;
+
+    internal CacheSync() {
+        this.spinLock = 0;
+        this.used = 0L;
+        this.capacity = 0L;
+        this.ttlUs = 0L;
+        this.sliding = 0L;
+        this.externalHits = 0L;
+    }
+
+    [AlwaysInline]
+    internal void Enter() {
+        if (Atomic.CompareExchangeBool(ref this.spinLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+            return;
+        }
+        this.EnterContended();
+    }
+
+    [NoInline]
+    private void EnterContended() {
+        int spins = 0;
+        while (true) {
+            while (Atomic.Load(ref this.spinLock, MemoryOrder.Relaxed) != 0) {
+                Atomic.Pause();
+                spins = spins + 1;
+                if (spins >= 64) {
+                    Thread.Sleep(0);
+                    spins = 0;
+                }
+            }
+            if (Atomic.CompareExchangeBool(ref this.spinLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+                return;
+            }
+        }
+    }
+
+    [AlwaysInline]
+    internal void Exit() {
+        Atomic.Store(ref this.spinLock, 0, MemoryOrder.Release);
+    }
+
+    [AlwaysInline]
+    internal int LoadUsed() {
+        return (int)Atomic.Load(ref this.used, MemoryOrder.Relaxed);
+    }
+
+    [AlwaysInline]
+    internal void StoreUsed(int v) {
+        Atomic.Store(ref this.used, (long)v, MemoryOrder.Relaxed);
+    }
+
+    [AlwaysInline]
+    internal int LoadCapacity() {
+        return (int)Atomic.Load(ref this.capacity, MemoryOrder.Relaxed);
+    }
+
+    [AlwaysInline]
+    internal void StoreCapacity(int v) {
+        Atomic.Store(ref this.capacity, (long)v, MemoryOrder.Relaxed);
+    }
+
+    [AlwaysInline]
+    internal long LoadTtlUs() {
+        return Atomic.Load(ref this.ttlUs, MemoryOrder.Relaxed);
+    }
+
+    [AlwaysInline]
+    internal void StoreTtlUs(long v) {
+        Atomic.Store(ref this.ttlUs, v, MemoryOrder.Relaxed);
+    }
+
+    [AlwaysInline]
+    internal bool LoadSliding() {
+        return Atomic.Load(ref this.sliding, MemoryOrder.Relaxed) != 0L;
+    }
+
+    [AlwaysInline]
+    internal void StoreSliding(bool v) {
+        Atomic.Store(ref this.sliding, v ? 1L : 0L, MemoryOrder.Relaxed);
+    }
+
+    [AlwaysInline]
+    internal void IncExternalHitsLocked() {
+        Atomic.Store(ref this.externalHits, this.externalHits + 1L, MemoryOrder.Relaxed);
+    }
+
+    [AlwaysInline]
+    internal long LoadExternalHits() {
+        return Atomic.Load(ref this.externalHits, MemoryOrder.Relaxed);
+    }
+}
