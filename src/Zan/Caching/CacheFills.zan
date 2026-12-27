@@ -11,31 +11,36 @@ internal class CacheFill {
 
 // 只跟踪尚未完成的请求。调用方在自己的锁内登记和结束，不在锁内执行工厂或远端 I/O。
 internal class CacheFills {
-    private Dict<string, CacheFill> active;
+    private Dict<string, CacheFill>? active;
 
     internal CacheFill Begin(string key) {
-        if (this.active == null) { this.active = new Dict<string, CacheFill>(); }
-        CacheFill fill = null;
-        if (!this.active.TryGetValue(key, out fill)) {
-            fill = new CacheFill();
-            this.active.Add(key, fill);
+        Dict<string, CacheFill>? map = this.active;
+        if (map == null) {
+            map = new Dict<string, CacheFill>();
+            this.active = map;
+        }
+        CacheFill fill = map.ContainsKey(key) ? map[key] : new CacheFill();
+        if (!map.ContainsKey(key)) {
+            map.Add(key, fill);
         }
         fill.running = fill.running + 1;
         return fill;
     }
 
     internal bool IsCurrent(string key, CacheFill fill) {
-        CacheFill current = null;
-        return this.active != null && this.active.TryGetValue(key, out current) && current == fill;
+        Dict<string, CacheFill>? map = this.active;
+        return map != null && map.ContainsKey(key) && map[key] == fill;
     }
 
     internal void Release(string key, CacheFill fill) {
         fill.running = fill.running - 1;
-        if (fill.running == 0 && this.IsCurrent(key, fill)) { this.active.Remove(key); }
+        Dict<string, CacheFill>? map = this.active;
+        if (fill.running == 0 && map != null && this.IsCurrent(key, fill)) { map.Remove(key); }
     }
 
     internal void Cancel(string key) {
-        if (this.active != null && this.active.Count > 0) { this.active.Remove(key); }
+        Dict<string, CacheFill>? map = this.active;
+        if (map != null && map.Count > 0) { map.Remove(key); }
     }
 
     internal void Clear() { this.active = null; }

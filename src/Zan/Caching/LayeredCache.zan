@@ -49,44 +49,46 @@ public class LayeredCache : IStringCache, IDisposable {
         }
     }
 
-    public string Get(string key) {
+    public string? Get(string key) {
         if (key == null) {
             Atomic.FetchAdd(ref this.misses, 1L, MemoryOrder.Relaxed);
             return null;
         }
         if (this.locked) {
             // L1 已自持锁：命中快路径直接绕过 statsSync 且在 L1 锁内顺带完成命中记账。
-            string fastLocal = this.l1.GetHitCounted(key);
+            string? fastLocal = this.l1.GetHitCounted(key);
             if (fastLocal != null) { return fastLocal; }
         }
-        CacheFill unused = null;
+        CacheFill? unused = null;
         return this.ReadMiss(key, false, out unused);
     }
 
     // 同键的读、穿透回填和写入共享登记，其他键的写入不影响本次回填。
-    private string Read(string key, bool keepMiss, out CacheFill fill) {
+    private string? Read(string key, bool keepMiss, out CacheFill? fill) {
         fill = null;
         if (this.locked) {
-            string fastLocal = this.l1.GetHitCounted(key);
+            string? fastLocal = this.l1.GetHitCounted(key);
             if (fastLocal != null) { return fastLocal; }
         }
         return this.ReadMiss(key, keepMiss, out fill);
     }
 
-    private string ReadMiss(string key, bool keepMiss, out CacheFill fill) {
+    private string? ReadMiss(string key, bool keepMiss, out CacheFill? fill) {
         fill = null;
         CacheSync sync = this.statsSync;
+        CacheFill? localFill = null;
         sync.Enter();
         try {
-            string local = this.l1.GetHitCounted(key);
+            string? local = this.l1.GetHitCounted(key);
             if (local != null) { return local; }
-            fill = this.fills.Begin(key);
+            localFill = this.fills.Begin(key);
+            fill = localFill;
         } finally { sync.Exit(); }
-        string remote = null;
+        string? remote = null;
         try { remote = this.l2.Get(key); }
         catch (Exception ex) {
             sync.Enter();
-            try { this.fills.Release(key, fill); }
+            try { if (localFill != null) { this.fills.Release(key, localFill); } }
             finally { sync.Exit(); }
             throw;
         }
@@ -94,15 +96,15 @@ public class LayeredCache : IStringCache, IDisposable {
         try {
             if (remote != null) {
                 Atomic.FetchAdd(ref this.l2Hits, 1L, MemoryOrder.Relaxed);
-                if (!fill.writing && this.fills.IsCurrent(key, fill)) {
+                if (localFill != null && !localFill.writing && this.fills.IsCurrent(key, localFill)) {
                     this.fills.Cancel(key);
                     this.l1.Set(key, remote);
-                } else {
-                    this.fills.Release(key, fill);
+                } else if (localFill != null) {
+                    this.fills.Release(key, localFill);
                 }
             } else {
                 Atomic.FetchAdd(ref this.misses, 1L, MemoryOrder.Relaxed);
-                if (!keepMiss) { this.fills.Release(key, fill); }
+                if (!keepMiss && localFill != null) { this.fills.Release(key, localFill); }
             }
         } finally { sync.Exit(); }
         return remote;
@@ -113,19 +115,20 @@ public class LayeredCache : IStringCache, IDisposable {
         this.Write(key, value, ttlMs, l1TtlMs, null);
     }
 
-    private string Write(string key, string value, long ttlMs, long l1TtlMs, CacheFill expected) {
-        CacheFill write = null;
+    private string Write(string key, string value, long ttlMs, long l1TtlMs, CacheFill? expected) {
+        CacheFill? write = null;
         CacheSync sync = this.statsSync;
         sync.Enter();
         try {
             if (expected != null && (expected.writing || !this.fills.IsCurrent(key, expected))) {
                 this.fills.Release(key, expected);
-                string winner = this.l1.Get(key);
+                string? winner = this.l1.Get(key);
                 return winner != null ? winner : value;
             }
             this.fills.Cancel(key);
-            write = this.fills.Begin(key);
-            write.writing = true;
+            CacheFill w = this.fills.Begin(key);
+            w.writing = true;
+            write = w;
         } finally { sync.Exit(); }
         bool success = false;
         try {
@@ -135,7 +138,7 @@ public class LayeredCache : IStringCache, IDisposable {
             sync.Enter();
             try {
                 // 写入重叠时无法从返回顺序推断后端落地顺序，下次读以 L2 为准。
-                if (success && this.fills.IsCurrent(key, write)) {
+                if (success && write != null && this.fills.IsCurrent(key, write)) {
                     long localTtl = l1TtlMs > 0L ? l1TtlMs : this.l1.TtlMs();
                     if (ttlMs > 0L && (localTtl <= 0L || localTtl > ttlMs)) { localTtl = ttlMs; }
                     this.l1.Set(key, value, localTtl);
@@ -162,16 +165,16 @@ public class LayeredCache : IStringCache, IDisposable {
     }
 
     // 获取缓存项；若未命中则通过 factory 生成并回填两层缓存后返回。
-    public string GetOrCreate(string key, long ttlMs, Func<string> factory) {
+    public string? GetOrCreate(string key, long ttlMs, Func<string> factory) {
         if (key == null) { return null; }
         if (factory == null) { return this.Get(key); }
-        CacheFill fill = null;
-        string existing = this.Read(key, true, out fill);
+        CacheFill? fill = null;
+        string? existing = this.Read(key, true, out fill);
         if (existing != null) { return existing; }
-        string created = null;
+        string? created = null;
         try { created = factory(); }
         finally {
-            if (created == null) {
+            if (created == null && fill != null) {
                 CacheSync sync = this.statsSync;
                 sync.Enter();
                 try { this.fills.Release(key, fill); }
@@ -183,16 +186,16 @@ public class LayeredCache : IStringCache, IDisposable {
     }
 
     // 异步获取缓存项；若未命中则通过异步 factory 生成并回填两层缓存后返回。
-    public async string GetOrCreateAsync(string key, long ttlMs, CacheFactoryAsync<string> factory) {
+    public async string? GetOrCreateAsync(string key, long ttlMs, CacheFactoryAsync<string> factory) {
         if (key == null) { return null; }
         if (factory == null) { return this.Get(key); }
-        CacheFill fill = null;
-        string existing = this.Read(key, true, out fill);
+        CacheFill? fill = null;
+        string? existing = this.Read(key, true, out fill);
         if (existing != null) { return existing; }
-        string created = null;
+        string? created = null;
         try { created = await factory(); }
         finally {
-            if (created == null) {
+            if (created == null && fill != null) {
                 CacheSync sync = this.statsSync;
                 sync.Enter();
                 try { this.fills.Release(key, fill); }

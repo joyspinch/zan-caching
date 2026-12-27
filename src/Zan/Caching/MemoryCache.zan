@@ -23,7 +23,7 @@ public class MemoryCache<TValue> : IDisposable {
     private List<CacheEntry<TValue>> slots;
     private Dict<string, int> index;
     private List<int> deadlines;
-    private CacheFills fills;
+    private CacheFills? fills;
     private int used;        // 占用槽位数
     private int freeHead;    // 空闲槽链表头，-1 = 无
     private int head;        // LRU 头（最近使用）
@@ -236,9 +236,9 @@ public class MemoryCache<TValue> : IDisposable {
     public TValue GetOrCreate(string key, long ttlMs, Func<TValue> factory) {
         if (key == null) { return null; }
         if (factory == null) { return this.Get(key); }
-        CacheFill fill = null;
+        CacheFill? fill = null;
         TValue existing = this.BeginFill(key, out fill);
-        if (existing != null) { return existing; }
+        if (existing != null || fill == null) { return existing; }
         TValue created = null;
         try { created = factory(); }
         finally { if (created == null) { this.EndFill(key, fill, null, 0L); } }
@@ -255,9 +255,9 @@ public class MemoryCache<TValue> : IDisposable {
     public async TValue GetOrCreateAsync(string key, long ttlMs, CacheFactoryAsync<TValue> factory) {
         if (key == null) { return null; }
         if (factory == null) { return this.Get(key); }
-        CacheFill fill = null;
+        CacheFill? fill = null;
         TValue existing = this.BeginFill(key, out fill);
-        if (existing != null) { return existing; }
+        if (existing != null || fill == null) { return existing; }
         TValue created = null;
         try { created = await factory(); }
         finally { if (created == null) { this.EndFill(key, fill, null, 0L); } }
@@ -266,7 +266,7 @@ public class MemoryCache<TValue> : IDisposable {
     }
 
     // 在同一个临界区完成未命中判定和登记，用户代码与 await 一律在锁外执行。
-    private TValue BeginFill(string key, out CacheFill fill) {
+    private TValue BeginFill(string key, out CacheFill? fill) {
         if (this.locked) {
             this.sync.Enter();
             try { return this.BeginFillCore(key, out fill); }
@@ -275,12 +275,16 @@ public class MemoryCache<TValue> : IDisposable {
         return this.BeginFillCore(key, out fill);
     }
 
-    private TValue BeginFillCore(string key, out CacheFill fill) {
+    private TValue BeginFillCore(string key, out CacheFill? fill) {
         fill = null;
         TValue existing = this.GetCore(key);
         if (existing != null) { return existing; }
-        if (this.fills == null) { this.fills = new CacheFills(); }
-        fill = this.fills.Begin(key);
+        CacheFills? f = this.fills;
+        if (f == null) {
+            f = new CacheFills();
+            this.fills = f;
+        }
+        fill = f.Begin(key);
         return null;
     }
 
@@ -294,7 +298,8 @@ public class MemoryCache<TValue> : IDisposable {
     }
 
     private TValue EndFillCore(string key, CacheFill fill, TValue value, long ttlMs) {
-        if (!this.fills.IsCurrent(key, fill)) {
+        CacheFills? f = this.fills;
+        if (f == null || !f.IsCurrent(key, fill)) {
             // 失效后的老请求仍可消费自己的结果，但不能复活已删除的键。
             if (value != null && this.ContainsCore(key)) {
                 int i = -1;
@@ -303,7 +308,7 @@ public class MemoryCache<TValue> : IDisposable {
             return value;
         }
         if (value != null) { this.SetCoreUs(key, value, MemoryCache<TValue>.ToTtlUs(ttlMs)); }
-        else { this.fills.Release(key, fill); }
+        else { f.Release(key, fill); }
         return value;
     }
 
@@ -391,7 +396,7 @@ public class MemoryCache<TValue> : IDisposable {
             this.RemoveCore(key);
             return;
         }
-        if (this.fills != null) { this.fills.Cancel(key); }
+        this.fills?.Cancel(key);
         long now = 0L;
         long expiresAt = 0L;
         if (deltaUs > 0L) {
@@ -442,7 +447,7 @@ public class MemoryCache<TValue> : IDisposable {
 
     private TValue TryRemoveCore(string key) {
         if (key == null) { return null; }
-        if (this.fills != null) { this.fills.Cancel(key); }
+        this.fills?.Cancel(key);
         int i = -1;
         if (!this.index.TryGetValue(key, out i)) {
             return null;
@@ -471,7 +476,7 @@ public class MemoryCache<TValue> : IDisposable {
 
     private bool RemoveCore(string key) {
         if (key == null) { return false; }
-        if (this.fills != null) { this.fills.Cancel(key); }
+        this.fills?.Cancel(key);
         int i = -1;
         if (!this.index.TryGetValue(key, out i)) {
             return false;
@@ -498,7 +503,7 @@ public class MemoryCache<TValue> : IDisposable {
     }
 
     private void ClearCore() {
-        if (this.fills != null) { this.fills.Clear(); }
+        this.fills?.Clear();
         int n = this.slots.Count;
         if (n > 256 && (this.capacity == 0 || n / 2 > this.capacity)) {
             this.index = new Dict<string, int>();
