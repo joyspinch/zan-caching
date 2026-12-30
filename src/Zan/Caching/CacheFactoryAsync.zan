@@ -1,0 +1,5 @@
+
+namespace Zan.Caching;
+
+// 异步缓存工厂委托。
+public async delegate T CacheFactoryAsync<T>();
